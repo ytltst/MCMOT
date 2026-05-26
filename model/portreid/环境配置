@@ -1,0 +1,7 @@
+conda create -n portreid python=3.10 -y
+conda activate portreid
+
+python -m pip install -U pip
+python -m pip install numpy pillow
+#根据自己的显卡，我的是5060只能安装nightly版本，40系列可安装发行版torch
+python -m pip install --pre torch --index-url https://pypi.tuna.tsinghua.edu.cn/simple --extra-index-url https://download.pytorch.org/whl/nightly/cu128
