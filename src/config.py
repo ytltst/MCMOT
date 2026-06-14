@@ -25,7 +25,7 @@ MQTT_CONFIG = {
 CAMERA_CONFIGS = [
     {
         'camera_id': 1,
-        'video_path': 'D:/lmf/MCMOT/mcmot-server/database/1.mp4',
+        'video_path': './database/1.mp4',
         'mqtt_topic_publish': 'camera1/truck_adjust',
         'mqtt_topic_subscribe': 'camera1/control',
         'process_name': 'CameraWorker_1',
@@ -33,7 +33,7 @@ CAMERA_CONFIGS = [
     },
     {
         'camera_id': 2,
-        'video_path': 'D:/lmf/MCMOT/mcmot_server/database/2.mp4',
+        'video_path': './database/2.mp4',
         'mqtt_topic_publish': 'camera2/truck_adjust',
         'mqtt_topic_subscribe': 'camera2/control',
         'process_name': 'CameraWorker_2',
@@ -41,7 +41,7 @@ CAMERA_CONFIGS = [
     },
     {
         'camera_id': 3,
-        'video_path': 'D:/lmf/MCMOT/mcmot_server/database/3.mp4',
+        'video_path': './database/3.mp4',
         'mqtt_topic_publish': 'camera3/truck_adjust',
         'mqtt_topic_subscribe': 'camera3/control',
         'process_name': 'CameraWorker_3',
@@ -51,7 +51,7 @@ CAMERA_CONFIGS = [
 
 # YOLO模型配置
 YOLO_CONFIG = {
-    'model_path': 'D:/lmf/MCMOT/mcmot_server/model/YOLO.pt',
+    'model_path': './model/YOLO.pt',
     'confidence_threshold': 0.75,
     'target_class': 'truck',
     'target_class_id': 0,
@@ -73,7 +73,7 @@ DEEPSORT_CONFIG = {
     'bgr': True,# 图像是否为 BGR 格式
     'embedder_gpu': True, # 嵌入器是否使用 GPU
     'polygon': False,# 是否使用多边形检测
-    'embedder_model_path': 'D:/lmf/MCMOT/mcmot_server/model/Deepsort/embedder/weights/swinv2_tiny_window8_256.pth'
+    'embedder_model_path': './model/Deepsort/embedder/weights/swinv2_tiny_window8_256.pth'
 }
 
 # 重识别匹配配置
@@ -84,7 +84,7 @@ REID_CONFIG = {
     'reid_check_interval': 2,
     'global_id_prefix': 'VEHICLE',
     'max_features_per_vehicle': 5,
-    'portreid_weight_path': 'D:/lmf/MCMOT/mcmot_server/model/portreid/weights/resnet50_checkpoint_2040.pt'
+    'portreid_weight_path': './model/portreid/weights/resnet50_checkpoint_2040.pt'
 }
 
 # Redis键命名规范

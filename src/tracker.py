@@ -53,7 +53,7 @@ class TrackerWorker:
     def startup(self):
         """启动Tracker，初始化模型和资源"""
         print(f"[{self.process_name}] 正在启动...")
-
+        print(f"[{self.process_name}] 当前工作目录: {os.getcwd()}")
         # 初始化YOLO模型
         try:
             self.model = YOLO(YOLO_CONFIG['model_path'])

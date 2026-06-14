@@ -1,3 +1,4 @@
+import os
 import threading
 import multiprocessing
 import time
@@ -7,6 +8,9 @@ from src.tracker import run_tracker, TrackerWorker
 
 def _run_tracker_process(camera_config):
     """全局函数，用于在子进程中运行tracker"""
+    # 设置工作目录为项目根目录（src的上一级）
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    os.chdir(project_root)
     process_name = f"TrackerProcess_{camera_config['camera_id']}"
     print(f"[{process_name}] 进程启动")
     try:

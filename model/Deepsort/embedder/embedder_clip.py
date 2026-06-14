@@ -4,12 +4,8 @@ from pathlib import Path
 
 # import clip
 import cv2
-
-import pkg_resources
-
 from PIL import Image
 from torchvision.transforms import transforms
-
 import os
 import numpy as np
 import torch
