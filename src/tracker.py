@@ -147,7 +147,6 @@ class TrackerWorker:
 
             return feature
 
-
         except Exception as e:
             print(f"[{self.process_name}] PortReID 特征提取失败: {e}")
             return None
