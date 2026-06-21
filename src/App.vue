@@ -432,7 +432,6 @@ function update_camera_info(viewer, myHostname) {
   console.log(`相机 ${myHostname} 参数已保存`);
 }
 
-
 //定位摄像头
 function move_to_camera_position(viewer, myHostname) {
   //使用保存的相机参数计算正确朝向
@@ -451,11 +450,48 @@ function move_to_camera_position(viewer, myHostname) {
         roll: cameraParams.roll
       }
     });
+
+    // 将摄像头参数保存为TXT文件
+    saveCameraParamsToTxt(myHostname, cameraParams);
   }
   console.log(`已移动到 ${myHostname} 位置，使用保存的朝向参数`);
 }
 
+// 将摄像头参数保存为TXT文件
+function saveCameraParamsToTxt(cameraName, cameraParams) {
+  try {const content = `
+${cameraParams.cameraPosition.x}
+${cameraParams.cameraPosition.y}
+${cameraParams.cameraPosition.z}
+${cameraParams.heading}
+${cameraParams.pitch}
+${cameraParams.roll}
+${cameraParams.clientWidth}
+${cameraParams.clientHeight}
+`;
 
+    // 创建Blob对象
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+
+    // 创建下载链接
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${cameraName}.txt`;
+
+    // 触发下载
+    document.body.appendChild(link);
+    link.click();
+
+    // 清理
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+
+    console.log(`摄像头参数已保存为: ${cameraName}.txt`);
+  } catch (error) {
+    console.error('保存摄像头参数到TXT文件时出错:', error);
+  }
+}
 
 // 智能尺寸调整函数
 function smartResizeFromStorage(myHostname) {
