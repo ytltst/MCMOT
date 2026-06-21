@@ -1,0 +1,12 @@
+numpy
+scipy
+pillow
+redis
+pymysql
+ultralytics
+torch
+torchvision
+timm
+loguru
+opencv-python
+websocket-client
