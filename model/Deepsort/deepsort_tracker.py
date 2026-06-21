@@ -1,10 +1,17 @@
-import time  # 导入时间模块
 import logging  # 导入日志模块
 from collections.abc import Iterable  # 导入可迭代对象接口
 
 import cv2  # 导入 OpenCV 库
 import numpy as np  # 导入 NumPy 库
+import torch
+import torch.nn.functional as F
 from model.Deepsort.embedder.embedder_clip import SWINV2_TINY_WINDOW8_256_WTS
+from model.portreid.embedder_utils import (
+    INPUT_SIZE as PORTREID_INPUT_SIZE,
+    PIXEL_MEAN as PORTREID_PIXEL_MEAN,
+    PIXEL_STD as PORTREID_PIXEL_STD,
+    build_model_and_load_weight as build_portreid_model_and_load_weight,
+)
 
 from model.Deepsort.embedder import SwinV2_Embedder
 
@@ -26,8 +33,57 @@ EMBEDDER_CHOICES = [
     "clip_ViT-B/32",
     "clip_ViT-B/16",
     "moco",
-    "swinv2"
+    "swinv2",
+    "portreid",
 ]
+
+
+class PortReID_Embedder:
+    """DeepSORT 内置适配器：统一使用港口车辆 ReID 模型提取外观特征。"""
+
+    def __init__(self, model_wts_path, max_batch_size=16, bgr=True, gpu=True, normalize=True):
+        self.device = torch.device("cuda" if gpu and torch.cuda.is_available() else "cpu")
+        self.model = build_portreid_model_and_load_weight(model_wts_path, self.device)
+        self.max_batch_size = max(1, int(max_batch_size))
+        self.bgr = bgr
+        self.normalize = normalize
+
+    def preprocess(self, np_image):
+        if np_image is None or np_image.size == 0:
+            return None
+
+        image = np_image
+        if self.bgr:
+            image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+        image = cv2.resize(image, PORTREID_INPUT_SIZE, interpolation=cv2.INTER_LINEAR)
+        image = image.astype(np.float32) / 255.0
+        image = (image - PORTREID_PIXEL_MEAN) / PORTREID_PIXEL_STD
+        image = image.transpose(2, 0, 1)
+        return torch.from_numpy(image).float()
+
+    def predict(self, np_images):
+        tensors = [self.preprocess(image) for image in np_images]
+        valid_items = [(index, tensor) for index, tensor in enumerate(tensors) if tensor is not None]
+        if not valid_items:
+            return []
+
+        features_by_index = {}
+        with torch.no_grad():
+            for start in range(0, len(valid_items), self.max_batch_size):
+                batch_items = valid_items[start:start + self.max_batch_size]
+                batch = torch.stack([item[1] for item in batch_items]).to(self.device)
+                features = self.model(batch)
+                if self.normalize:
+                    features = F.normalize(features, p=2, dim=1)
+                features = features.detach().cpu().numpy()
+
+                for (original_index, _), feature in zip(batch_items, features):
+                    features_by_index[original_index] = feature
+
+        feature_dim = next(iter(features_by_index.values())).shape[0]
+        zero_feature = np.zeros(feature_dim, dtype=np.float32)
+        return [features_by_index.get(index, zero_feature) for index in range(len(np_images))]
 
 
 class DeepSort(object):
@@ -134,6 +190,13 @@ class DeepSort(object):
                     self.embedder = SwinV2_Embedder(
                         model_wts_path=embedder_wts if embedder_wts else SWINV2_TINY_WINDOW8_256_WTS,
                         half=half,
+                        max_batch_size=16,
+                        bgr=bgr,
+                        gpu=embedder_gpu,
+                    )
+                elif embedder == "portreid":
+                    self.embedder = PortReID_Embedder(
+                        model_wts_path=embedder_wts,
                         max_batch_size=16,
                         bgr=bgr,
                         gpu=embedder_gpu,

@@ -1,113 +1,95 @@
-import os
-import threading
 import multiprocessing
+import os
 import time
-from src.config import CAMERA_CONFIGS, THREAD_CONFIG
-from src.tracker import run_tracker, TrackerWorker
+
+from src.config import CAMERA_CONFIGS
+from src.tracker import run_tracker
 
 
 def _run_tracker_process(camera_config):
-    """全局函数，用于在子进程中运行tracker"""
-    # 设置工作目录为项目根目录（src的上一级）
     project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     os.chdir(project_root)
     process_name = f"TrackerProcess_{camera_config['camera_id']}"
-    print(f"[{process_name}] 进程启动")
+    print(f"[{process_name}] 已启动", flush=True)
     try:
         run_tracker(camera_config)
-    except Exception as e:
-        print(f"[{process_name}] 进程异常: {e}")
+    except KeyboardInterrupt:
+        pass
+    except Exception as exc:
+        print(f"[{process_name}] 进程异常：{exc}", flush=True)
     finally:
-        print(f"[{process_name}] 进程结束")
+        print(f"[{process_name}] 已结束", flush=True)
 
 
 class CameraWorker:
     def __init__(self):
-        """初始化CameraWorker，管理三个tracker进程"""
-        self.camera_configs = CAMERA_CONFIGS[:3]  # 取前3个摄像头配置
-        self.tracker_threads = []
+        self.camera_configs = CAMERA_CONFIGS[:3]
         self.tracker_processes = []
         self.running = False
-
-        print("[CameraWorker] 初始化完成")
+        print("[摄像头管理进程] 初始化完成", flush=True)
 
     def start_tracker_process(self, camera_config):
-        """
-        在单独进程中启动tracker
-        """
         process_name = f"TrackerProcess_{camera_config['camera_id']}"
-
-        process = multiprocessing.Process(target=_run_tracker_process, args=(camera_config,), name=process_name)
+        process = multiprocessing.Process(
+            target=_run_tracker_process,
+            args=(camera_config,),
+            name=process_name,
+        )
         process.start()
-
         self.tracker_processes.append(process)
-        print(f"[CameraWorker] 已启动进程: {process_name} (PID: {process.pid})")
+        print(f"[摄像头管理进程] 已启动 {process_name}，PID={process.pid}", flush=True)
 
     def start_all_trackers(self):
-        """启动所有tracker进程"""
-        print("[CameraWorker] 启动所有Tracker进程...")
+        print("[摄像头管理进程] 正在启动所有跟踪器进程", flush=True)
         self.running = True
-
         for config in self.camera_configs:
             self.start_tracker_process(config)
-            time.sleep(0.5)  # 稍微延迟启动，避免资源竞争
-
-        print(f"[CameraWorker] 所有Tracker进程已启动，共 {len(self.tracker_processes)} 个进程")
+            time.sleep(0.5)
+        print(f"[摄像头管理进程] 已启动 {len(self.tracker_processes)} 个跟踪器进程", flush=True)
 
     def stop_all_trackers(self):
-        """停止所有tracker进程"""
-        print("[CameraWorker] 停止所有Tracker进程...")
+        print("[摄像头管理进程] 正在停止所有跟踪器进程", flush=True)
         self.running = False
-
-        # 等待所有进程结束
         for process in self.tracker_processes:
             if process.is_alive():
                 process.terminate()
                 process.join(timeout=5.0)
-
+                if process.is_alive():
+                    process.kill()
+                    process.join(timeout=2.0)
         self.tracker_processes.clear()
-        print("[CameraWorker] 所有Tracker进程已停止")
+        print("[摄像头管理进程] 所有跟踪器进程已停止", flush=True)
 
     def get_process_status(self):
-        """获取所有进程的状态"""
         status = []
-        for i, process in enumerate(self.tracker_processes):
+        for index, process in enumerate(self.tracker_processes):
             status.append({
-                'process_name': process.name,
-                'is_alive': process.is_alive(),
-                'pid': process.pid,
-                'camera_id': self.camera_configs[i]['camera_id']
+                "process_name": process.name,
+                "is_alive": process.is_alive(),
+                "pid": process.pid,
+                "camera_id": self.camera_configs[index]["camera_id"],
             })
         return status
 
     def run(self):
-        """运行CameraWorker"""
-        print("[CameraWorker] CameraWorker开始运行")
-
+        print("[摄像头管理进程] 开始运行", flush=True)
         try:
-            # 启动所有tracker进程
             self.start_all_trackers()
-
-            # 主循环 - 监控进程状态
             while self.running:
-                time.sleep(10)
-
-                # 检查进程状态
-                status = self.get_process_status()
-                for s in status:
-                    if not s['is_alive']:
-                        print(f"[CameraWorker] 警告: {s['process_name']} (PID: {s['pid']}) 已停止")
-
+                time.sleep(5)
+                for status in self.get_process_status():
+                    if not status["is_alive"]:
+                        print(
+                            f"[摄像头管理进程] 警告：{status['process_name']} "
+                            f"(PID={status['pid']}) 已停止"
+                        )
         except KeyboardInterrupt:
-            print("\n[CameraWorker] 被用户中断")
-        except Exception as e:
-            print(f"[CameraWorker] 运行出错: {e}")
+            print("\n[摄像头管理进程] 收到中断信号", flush=True)
         finally:
             self.stop_all_trackers()
-            print("[CameraWorker] CameraWorker已停止")
+            print("[摄像头管理进程] 已停止", flush=True)
 
 
-if __name__ == '__main__':
-    multiprocessing.set_start_method('spawn', force=True)
-    worker = CameraWorker()
-    worker.run()
+if __name__ == "__main__":
+    multiprocessing.set_start_method("spawn", force=True)
+    CameraWorker().run()
