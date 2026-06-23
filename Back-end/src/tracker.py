@@ -2,6 +2,7 @@
 
 import base64
 import json
+import math
 import os
 import time
 
@@ -12,7 +13,7 @@ import torch
 from ultralytics import YOLO
 
 from model.Deepsort.deepsort_tracker import DeepSort
-from src.config import DEEPSORT_CONFIG, REDIS_KEYS, RUNTIME_CONFIG, YOLO_CONFIG
+from src.config import DEEPSORT_CONFIG, LOCAL_TRACK_STITCH_CONFIG, REDIS_KEYS, RUNTIME_CONFIG, YOLO_CONFIG
 from src.redis_client import RedisClient
 
 
@@ -66,6 +67,9 @@ class TrackerWorker:
         self.last_source_frame_index = -1
 
         self.track_colors = {}
+        self.raw_to_stable_track_ids = {}
+        self.stable_track_states = {}
+        self.lost_stable_track_states = {}
         self.color_palette = [
             (0, 255, 0), (255, 0, 0), (0, 0, 255), (255, 255, 0),
             (0, 255, 255), (255, 0, 255), (128, 255, 0), (255, 128, 0),
@@ -185,6 +189,9 @@ class TrackerWorker:
         frame_dispatcher.reset()
         self.frame_count = 0
         self.track_colors.clear()
+        self.raw_to_stable_track_ids.clear()
+        self.stable_track_states.clear()
+        self.lost_stable_track_states.clear()
         if self.redis_client:
             self.redis_client.clear_camera_tracks(self.camera_id)
         print(f"[{self.process_name}] 视频到达结尾，已从头继续播放", flush=True)
@@ -252,6 +259,165 @@ class TrackerWorker:
         center_x = x1 + width / 2
         center_y = y1 + height / 2
         return [round(center_x / frame_width, 4), round(center_y / frame_height, 4)]
+
+    def local_stitch_enabled(self):
+        if not LOCAL_TRACK_STITCH_CONFIG.get("enabled", False):
+            return False
+        enabled_camera_ids = LOCAL_TRACK_STITCH_CONFIG.get("enabled_camera_ids")
+        if not enabled_camera_ids:
+            return True
+        return int(self.camera_id) in {int(camera_id) for camera_id in enabled_camera_ids}
+
+    @staticmethod
+    def bbox_center(bbox):
+        x1, y1, width, height = bbox
+        return x1 + width / 2, y1 + height / 2
+
+    @staticmethod
+    def cosine_similarity(feature_a, feature_b):
+        if feature_a is None or feature_b is None:
+            return None
+
+        dot_product = 0.0
+        norm_a = 0.0
+        norm_b = 0.0
+        for value_a, value_b in zip(feature_a, feature_b):
+            value_a = float(value_a)
+            value_b = float(value_b)
+            dot_product += value_a * value_b
+            norm_a += value_a * value_a
+            norm_b += value_b * value_b
+
+        if norm_a <= 0 or norm_b <= 0:
+            return None
+        return dot_product / (math.sqrt(norm_a) * math.sqrt(norm_b))
+
+    def resolve_stable_track_id(
+        self,
+        raw_track_id,
+        bbox,
+        feature,
+        source_frame_index,
+        frame_interval,
+        frame_width,
+        frame_height,
+    ):
+        if not self.local_stitch_enabled():
+            return raw_track_id
+
+        if raw_track_id in self.raw_to_stable_track_ids:
+            stable_track_id = self.raw_to_stable_track_ids[raw_track_id]
+            self.update_stable_track_state(
+                stable_track_id, raw_track_id, bbox, feature, source_frame_index, frame_interval
+            )
+            return stable_track_id
+
+        matched_stable_track_id = self.match_lost_stable_track(
+            bbox, feature, source_frame_index, frame_interval, frame_width, frame_height
+        )
+        stable_track_id = matched_stable_track_id if matched_stable_track_id is not None else raw_track_id
+        self.raw_to_stable_track_ids[raw_track_id] = stable_track_id
+        self.lost_stable_track_states.pop(stable_track_id, None)
+        self.update_stable_track_state(
+            stable_track_id, raw_track_id, bbox, feature, source_frame_index, frame_interval
+        )
+        return stable_track_id
+
+    def match_lost_stable_track(self, bbox, feature, source_frame_index, frame_interval, frame_width, frame_height):
+        if not self.lost_stable_track_states:
+            return None
+
+        best_match = None
+        best_score = 0.0
+        center_x, center_y = self.bbox_center(bbox)
+        image_diag = math.hypot(frame_width, frame_height)
+        max_gap_ticks = LOCAL_TRACK_STITCH_CONFIG["max_gap_ticks"]
+        max_center_distance = LOCAL_TRACK_STITCH_CONFIG["max_center_distance"]
+        strong_motion_distance = LOCAL_TRACK_STITCH_CONFIG["strong_motion_distance"]
+        min_feature_similarity = LOCAL_TRACK_STITCH_CONFIG["min_feature_similarity"]
+        score_threshold = LOCAL_TRACK_STITCH_CONFIG["score_threshold"]
+        feature_weight = LOCAL_TRACK_STITCH_CONFIG["feature_weight"]
+        motion_weight = LOCAL_TRACK_STITCH_CONFIG["motion_weight"]
+
+        for stable_track_id, state in list(self.lost_stable_track_states.items()):
+            gap_ticks = max(
+                1.0,
+                (source_frame_index - state["source_frame_index"]) / max(1, frame_interval),
+            )
+            if gap_ticks > max_gap_ticks:
+                continue
+
+            last_center_x, last_center_y = state["center"]
+            velocity_x, velocity_y = state.get("velocity", (0.0, 0.0))
+            predicted_center_x = last_center_x + velocity_x * gap_ticks
+            predicted_center_y = last_center_y + velocity_y * gap_ticks
+            normalized_distance = math.hypot(
+                center_x - predicted_center_x,
+                center_y - predicted_center_y,
+            ) / max(1.0, image_diag)
+            if normalized_distance > max_center_distance:
+                continue
+
+            similarity = self.cosine_similarity(feature, state.get("feature"))
+            if similarity is not None and similarity < min_feature_similarity and normalized_distance > strong_motion_distance:
+                continue
+
+            motion_score = max(0.0, 1.0 - normalized_distance / max_center_distance)
+            feature_score = max(0.0, similarity) if similarity is not None else motion_score
+            score = feature_weight * feature_score + motion_weight * motion_score
+            if score >= score_threshold and score > best_score:
+                best_score = score
+                best_match = stable_track_id
+
+        if best_match is not None:
+            print(
+                f"[{self.process_name}] 单摄像头轨迹续接 | stable_id={best_match} | score={best_score:.3f}",
+                flush=True,
+            )
+        return best_match
+
+    def update_stable_track_state(self, stable_track_id, raw_track_id, bbox, feature, source_frame_index, frame_interval):
+        center = self.bbox_center(bbox)
+        previous_state = self.stable_track_states.get(stable_track_id)
+        velocity = (0.0, 0.0)
+        if previous_state is not None:
+            gap_ticks = max(
+                1.0,
+                (source_frame_index - previous_state["source_frame_index"]) / max(1, frame_interval),
+            )
+            previous_center = previous_state["center"]
+            velocity = (
+                (center[0] - previous_center[0]) / gap_ticks,
+                (center[1] - previous_center[1]) / gap_ticks,
+            )
+
+        self.stable_track_states[stable_track_id] = {
+            "raw_track_id": raw_track_id,
+            "bbox": bbox,
+            "center": center,
+            "feature": feature,
+            "source_frame_index": source_frame_index,
+            "timestamp": time.time(),
+            "velocity": velocity,
+        }
+
+    def retire_inactive_tracks(self, active_raw_track_ids, source_frame_index, frame_interval):
+        if not self.local_stitch_enabled():
+            return
+
+        for raw_track_id, stable_track_id in list(self.raw_to_stable_track_ids.items()):
+            if raw_track_id in active_raw_track_ids:
+                continue
+            state = self.stable_track_states.pop(stable_track_id, None)
+            if state is not None:
+                self.lost_stable_track_states[stable_track_id] = state
+            self.raw_to_stable_track_ids.pop(raw_track_id, None)
+
+        max_gap_ticks = LOCAL_TRACK_STITCH_CONFIG["max_gap_ticks"]
+        for stable_track_id, state in list(self.lost_stable_track_states.items()):
+            gap_ticks = (source_frame_index - state["source_frame_index"]) / max(1, frame_interval)
+            if gap_ticks > max_gap_ticks:
+                self.lost_stable_track_states.pop(stable_track_id, None)
 
     def save_latest_frame(self, frame, active_track_count):
         if not self.redis_client or not RUNTIME_CONFIG["save_latest_frames"]:
@@ -341,6 +507,7 @@ class TrackerWorker:
             self.log_overlapping_boxes("YOLO检测", [detection[0] for detection in detections])
 
             tracks = self.tracker.update_tracks(detections, frame=frame)
+            active_raw_track_ids = set()
             active_track_ids = set()
             active_track_boxes = []
             console_rows = []
@@ -355,16 +522,10 @@ class TrackerWorker:
                 if ltrb is None:
                     continue
 
-                track_id = int(track.track_id) if isinstance(track.track_id, str) else track.track_id
+                raw_track_id = int(track.track_id) if isinstance(track.track_id, str) else track.track_id
                 x1, y1, x2, y2 = ltrb.astype(int)
                 bbox = [int(x1), int(y1), int(x2 - x1), int(y2 - y1)]
-                active_track_ids.add(track_id)
                 active_track_boxes.append(bbox)
-
-                if track_id not in self.track_colors:
-                    self.track_colors[track_id] = self.color_palette[
-                        len(self.track_colors) % len(self.color_palette)
-                    ]
 
                 try:
                     feature = track.get_feature()
@@ -375,6 +536,23 @@ class TrackerWorker:
 
                 if feature_list is None:
                     continue
+
+                track_id = self.resolve_stable_track_id(
+                    raw_track_id,
+                    bbox,
+                    feature_list,
+                    source_frame_index,
+                    frame_dispatcher.frame_interval,
+                    frame_width,
+                    frame_height,
+                )
+                active_raw_track_ids.add(raw_track_id)
+                active_track_ids.add(track_id)
+
+                if track_id not in self.track_colors:
+                    self.track_colors[track_id] = self.color_palette[
+                        len(self.track_colors) % len(self.color_palette)
+                    ]
 
                 position = self.calculate_position(bbox, frame_width, frame_height)
                 try:
@@ -417,6 +595,11 @@ class TrackerWorker:
                 )
 
             self.log_overlapping_boxes("DeepSORT轨迹", active_track_boxes)
+            self.retire_inactive_tracks(
+                active_raw_track_ids,
+                source_frame_index,
+                frame_dispatcher.frame_interval,
+            )
 
             if console_rows and self.should_log_tracks_to_console():
                 print(

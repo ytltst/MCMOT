@@ -77,6 +77,18 @@ DEEPSORT_CONFIG = {
     "embedder_model_path": "./model/portreid/weights/resnet50_checkpoint_2040.pt",
 }
 
+LOCAL_TRACK_STITCH_CONFIG = {
+    "enabled": True,
+    "enabled_camera_ids": [2],
+    "max_gap_ticks": 24,
+    "max_center_distance": 0.55,
+    "strong_motion_distance": 0.18,
+    "min_feature_similarity": 0.45,
+    "score_threshold": 0.62,
+    "feature_weight": 0.45,
+    "motion_weight": 0.55,
+}
+
 REID_CONFIG = {
     "feature_similarity_threshold": 0.85,
     "temporal_window": 5.0,
