@@ -27,38 +27,40 @@ let eventSocket = null;
 let cesiumViewer = null;
 let cameraProjectionViewers = {};
 let mapRenderCleanupTimer = null;
+let mapResizeHandler = null;
 let truckAnimations = {}; // 存储每辆车当前的移动动画，避免多个动画叠加
 let truckLastSeenAt = {}; // 记录每辆车最后一次收到有效位置的时间
 let trackEntityKeyMap = {}; // camera_id:track_id -> 稳定实体ID，避免ReID换全局ID时实体闪烁
 let websocketClientNameList = new Set(); // 存储已存在的客户端名
-let myHostname = 'camera0'; // 当前客户端的名字
+const availableCameraIds = [1, 2, 3];
+let myHostname = 'frontend-map'; // 当前地图前端客户端名
 let trucks = {};
 const WEBSOCKET_BASE_URL = import.meta.env.VITE_MCMOT_WS_URL || 'ws://localhost:8000'; // 存储所有卡车实体，以名字为键
 
 const CAMERA_VIEW_PARAMS = {
   1: {
-    position: new Cesium.Cartesian3(-2836307.3575420454, 4647686.781971996, 3310798.4721971285),
-    heading: 5.533646690764719,
-    pitch: -0.23347198167983563,
-    roll: 0.000001574994333175539,
-    clientWidth: 1320,
-    clientHeight: 750,
+    position: new Cesium.Cartesian3(-2836301.286093399, 4647690.0104400115, 3310799.1609889995),
+    heading: 5.53364617786476,
+    pitch: -0.22347198210732655,
+    roll: 2.3749263684536004e-06,
+    clientWidth: 1395,
+    clientHeight: 758,
   },
   2: {
-    position: new Cesium.Cartesian3(-2836051.2986172317,4647760.709208144,3310910.653792414),
-    heading: 0.8989165495340092,
-    pitch: -0.10512529833548778,
-    roll: 6.283183654620013,
-    clientWidth: 1320,
-    clientHeight: 750,
+    position: new Cesium.Cartesian3(-2836045.033232097, 4647777.846751322, 3310897.1606493755),
+    heading: 0.8909630437807445,
+    pitch: -0.10778701474816121,
+    roll: 6.890939818759989e-08,
+    clientWidth: 1395,
+    clientHeight: 758,
   },
   3: {
-    position: new Cesium.Cartesian3(-2835992.5357534657, 4647807.543446494, 3310921.8896598183),
-    heading: 5.240828462688298,
-    pitch: -0.23167240447005377,
-    roll: 6.283182759147255,
-    clientWidth: 1320,
-    clientHeight: 750,
+    position: new Cesium.Cartesian3(-2835442.507008039, 4647923.119255046, 3311226.9642638704),
+    heading: 2.0038771222846847,
+    pitch: -0.09833090448757309,
+    roll: 6.282197708580045,
+    clientWidth: 1073,
+    clientHeight: 758,
   },
 };
 const ACTIVE_POSITION_MAX_AGE_SECONDS = 10; // 后端/ReID偶发延迟时不立即丢弃车辆
@@ -88,9 +90,29 @@ function sendEventMessage(payload) {
   }
 }
 
+function getAdjustCameraId(payload) {
+  const explicitCameraId = Number(payload?.camera_id ?? payload?.cameraId);
+  if (availableCameraIds.includes(explicitCameraId)) {
+    return explicitCameraId;
+  }
+
+  const target = String(payload?.target || payload?.client_name || '');
+  const match = target.match(/^camera([1-3])$/);
+  return match ? Number(match[1]) : null;
+}
+
+function getCameraStorageName(cameraIdOrName) {
+  const cameraId = Number(cameraIdOrName);
+  if (availableCameraIds.includes(cameraId)) {
+    return `camera${cameraId}`;
+  }
+  return String(cameraIdOrName || 'camera1');
+}
+
 function handleViewAdjustMessage(viewer, payload) {
   const target = payload.target || payload.client_name || myHostname;
-  if (target !== myHostname && target !== 'all') {
+  const cameraId = getAdjustCameraId(payload);
+  if (target !== myHostname && target !== 'frontend' && target !== 'all' && !cameraId) {
     return;
   }
 
@@ -105,8 +127,11 @@ function handleViewAdjustMessage(viewer, payload) {
     case 'camera_moveRight': camera_moveRight(viewer); break;
     case 'camera_moveForward': camera_moveForward(viewer); break;
     case 'camera_moveBackward': camera_moveBackward(viewer); break;
-    case 'camera_reset': update_camera_info(viewer, myHostname); break;
-    case 'camera_position': move_to_camera_position(viewer, myHostname); break;
+    case 'camera_focus_saved': focus_saved_camera(viewer, cameraId || 1); break;
+    case 'camera_save_position': update_camera_info(viewer, cameraId || 1); break;
+    case 'camera_reset': update_camera_info(viewer, cameraId || 1); break;
+    case 'camera_position': focus_saved_camera(viewer, cameraId || 1); break;
+    case 'camera_get_params': send_camera_params(viewer, cameraId || 1); break;
     default: console.warn('未知视角指令:', payload.order);
   }
   capture_send_image(viewer);
@@ -123,6 +148,7 @@ function connectEventSocket(viewer) {
       sendEventMessage({
         type: 'frontend_register',
         client_name: myHostname,
+        available_cameras: availableCameraIds,
       });
     };
     eventSocket.onmessage = (event) => {
@@ -133,7 +159,11 @@ function connectEventSocket(viewer) {
           return;
         }
         if (payload.type === 'register_request') {
-          sendEventMessage({type: 'frontend_register', client_name: myHostname});
+          sendEventMessage({
+            type: 'frontend_register',
+            client_name: myHostname,
+            available_cameras: availableCameraIds,
+          });
           return;
         }
         if (payload.type === 'view_adjust') {
@@ -501,6 +531,12 @@ onMounted(async () => {
 
   // 版权信息和数据归属隐藏
   viewer.cesiumWidget.creditContainer.style.display = 'none';
+  viewer.resize();
+  mapResizeHandler = () => {
+    viewer.resize();
+    viewer.scene.requestRender();
+  };
+  window.addEventListener('resize', mapResizeHandler);
 
   // 添加高德影像图
   const atLayer = new Cesium.UrlTemplateImageryProvider({
@@ -560,12 +596,6 @@ onMounted(async () => {
           }
         });
         break;
-      case 'z': // 显示中心点坐标5秒
-        Show_CenterPoint_For5s(viewer,centerPointEntity);
-        break;
-      case 'w':
-        capture_send_image(viewer)
-        break;
       case 'd': // 开启/结束绘制模式（黄色线）
         toggleDrawingMode(viewer, Cesium.Color.YELLOW);
         break;
@@ -596,6 +626,10 @@ onUnmounted(() => {
   if (mapRenderCleanupTimer) {
     window.clearInterval(mapRenderCleanupTimer);
     mapRenderCleanupTimer = null;
+  }
+  if (mapResizeHandler) {
+    window.removeEventListener('resize', mapResizeHandler);
+    mapResizeHandler = null;
   }
   Object.keys(truckAnimations).forEach(cancelTruckAnimation);
   truckAnimations = {};
@@ -682,9 +716,56 @@ function create_use_TruckEntity(viewer, truckName, nextPosition, item = null) {
 }
 
 // 保存所有相机参数
-function update_camera_info(viewer, myHostname) {
+function serializeCartesian3(cartesian) {
+  if (!cartesian) {
+    return null;
+  }
+  return {
+    x: cartesian.x,
+    y: cartesian.y,
+    z: cartesian.z,
+  };
+}
+
+function build_camera_params_payload(viewer, cameraIdOrName = 1, messageType = 'camera_params') {
   const width = viewer.container.clientWidth;
   const height = viewer.container.clientHeight;
+  const cameraName = getCameraStorageName(cameraIdOrName);
+  const match = cameraName.match(/(\d+)$/);
+  const cameraId = match ? Number(match[1]) : 1;
+
+  return {
+    type: messageType,
+    client_name: myHostname,
+    target: cameraName,
+    camera_id: cameraId,
+    cameraParams: {
+      position: serializeCartesian3(viewer.camera.position),
+      cameraPosition: serializeCartesian3(viewer.camera.position),
+      heading: viewer.camera.heading,
+      pitch: viewer.camera.pitch,
+      roll: viewer.camera.roll,
+      fov: viewer.camera.frustum.fov,
+      near: viewer.camera.frustum.near,
+      far: viewer.camera.frustum.far,
+      clientWidth: width,
+      clientHeight: height,
+      topLeft: serializeCartesian3(viewer.scene.globe.pick(viewer.camera.getPickRay(new Cesium.Cartesian2(0, 0)), viewer.scene)),
+      bottomLeft: serializeCartesian3(viewer.scene.globe.pick(viewer.camera.getPickRay(new Cesium.Cartesian2(0, height)), viewer.scene)),
+      topRight: serializeCartesian3(viewer.scene.globe.pick(viewer.camera.getPickRay(new Cesium.Cartesian2(width, 0)), viewer.scene)),
+      bottomRight: serializeCartesian3(viewer.scene.globe.pick(viewer.camera.getPickRay(new Cesium.Cartesian2(width, height)), viewer.scene)),
+    },
+  };
+}
+
+function send_camera_params(viewer, cameraIdOrName = 1, messageType = 'camera_params') {
+  sendEventMessage(build_camera_params_payload(viewer, cameraIdOrName, messageType));
+}
+
+function update_camera_info(viewer, cameraIdOrName = 1) {
+  const width = viewer.container.clientWidth;
+  const height = viewer.container.clientHeight;
+  const cameraName = getCameraStorageName(cameraIdOrName);
 
   const cameraParams = {
     // 用于调整摄像头位置
@@ -706,15 +787,17 @@ function update_camera_info(viewer, myHostname) {
 
   // 保存
   const dataToSave = { cameraParams };
-  localStorage.setItem(myHostname, JSON.stringify(dataToSave));
-  console.log(`相机 ${myHostname} 参数已保存`);
+  localStorage.setItem(cameraName, JSON.stringify(dataToSave));
+  send_camera_params(viewer, cameraName, 'camera_params');
+  console.log(`Camera ${cameraName} params saved`);
 }
 
 
 //定位摄像头
-function move_to_camera_position(viewer, myHostname) {
+function move_to_camera_position(viewer, cameraIdOrName = 1) {
+  const cameraName = getCameraStorageName(cameraIdOrName);
   //使用保存的相机参数计算正确朝向
-  const savedData = localStorage.getItem(myHostname);
+  const savedData = localStorage.getItem(cameraName);
   if (savedData) {
     const data = JSON.parse(savedData);
     const { cameraParams } = data;
@@ -730,7 +813,50 @@ function move_to_camera_position(viewer, myHostname) {
       }
     });
   }
-  console.log(`已移动到 ${myHostname} 位置，使用保存的朝向参数`);
+  send_camera_params(viewer, cameraName, 'camera_position');
+  console.log(`Restored camera ${cameraName} from saved params`);
+}
+
+function focus_saved_camera(viewer, cameraIdOrName = 1) {
+  const cameraName = getCameraStorageName(cameraIdOrName);
+  const cameraId = Number(cameraName.replace('camera', '')) || 1;
+  const savedData = localStorage.getItem(cameraName);
+
+  if (savedData) {
+    try {
+      const data = JSON.parse(savedData);
+      const params = data.cameraParams;
+      const positionValue = params.cameraPosition || params.position;
+      const destination = new Cesium.Cartesian3(positionValue.x, positionValue.y, positionValue.z);
+      viewer.camera.setView({
+        destination,
+        orientation: {
+          heading: params.heading,
+          pitch: params.pitch,
+          roll: params.roll,
+        },
+      });
+      capture_send_image(viewer);
+      return;
+    } catch (error) {
+      console.warn('读取本地保存的摄像头参数失败，改用源码参数:', error);
+    }
+  }
+
+  const sourceParams = CAMERA_VIEW_PARAMS[cameraId];
+  if (!sourceParams) {
+    console.warn('未找到源码中的摄像头参数:', cameraId);
+    return;
+  }
+  viewer.camera.setView({
+    destination: sourceParams.position,
+    orientation: {
+      heading: sourceParams.heading,
+      pitch: sourceParams.pitch,
+      roll: sourceParams.roll,
+    },
+  });
+  capture_send_image(viewer);
 }
 
 
@@ -1317,6 +1443,7 @@ function capture_send_image(viewer) {
       const imageData = dataUrl.split(',')[1];
       sendEventMessage({
         type: 'view_screenshot',
+        client_name: myHostname,
         image: imageData,
         captured_at: new Date().toISOString(),
       });
@@ -1454,6 +1581,15 @@ html, body, #app {
   position: absolute;
   top: 0;
   width: 100vw;
+}
+
+#cesiumContainer,
+#cesiumContainer .cesium-viewer,
+#cesiumContainer .cesium-viewer-cesiumWidgetContainer,
+#cesiumContainer .cesium-widget,
+#cesiumContainer canvas {
+  height: 100% !important;
+  width: 100% !important;
 }
 
 .statusBadge {

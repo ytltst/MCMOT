@@ -80,6 +80,21 @@ class TrackerWorker:
             if configured_device.startswith("cuda") and not torch.cuda.is_available():
                 print(f"[{self.process_name}] 未检测到可用 GPU，YOLO 自动改用 CPU", flush=True)
                 return "cpu"
+            if configured_device.startswith("cuda"):
+                try:
+                    device_index = int(configured_device.split(":", 1)[1]) if ":" in configured_device else 0
+                except ValueError:
+                    device_index = 0
+
+                cuda_count = torch.cuda.device_count()
+                if device_index < 0 or device_index >= cuda_count:
+                    fallback_device = "cuda:0" if cuda_count > 0 else "cpu"
+                    print(
+                        f"[{self.process_name}] 配置的 YOLO 设备 {configured_device} 不存在，"
+                        f"当前可用 CUDA 设备数：{cuda_count}，自动改用 {fallback_device}",
+                        flush=True,
+                    )
+                    return fallback_device
             return configured_device
 
         return "cuda:0" if torch.cuda.is_available() else "cpu"
