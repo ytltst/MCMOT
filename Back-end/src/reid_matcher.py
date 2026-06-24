@@ -41,15 +41,12 @@ class ReIDMatcher:
     def find_best_match(self, current_vehicle_id, current_features):
         best_match_id = None
         best_similarity = 0.0
-        active_vehicle_ids = self.redis_client.get_active_vehicle_ids()
 
         for vehicle_data in self.redis_client.get_all_vehicle_features():
             vehicle_id = vehicle_data["vehicle_id"]
             if vehicle_id == current_vehicle_id:
                 continue
-            # 只有已经不在当前活跃轨迹里的全局ID，才算“已有老车”候选。
-            if vehicle_id in active_vehicle_ids:
-                continue
+            # 允许仍在其他摄像头活跃的已确认车辆作为候选，支持重叠视野内的交接。
             if vehicle_data.get("has_matched") is not True:
                 continue
 
@@ -153,13 +150,6 @@ class ReIDMatcher:
             ttl_seconds=REID_CONFIG["mapping_ttl_seconds"],
         )
         self.redis_client.save_vehicle_feature(vehicle_id, feature, camera_id, track_id)
-        self.redis_client.save_vehicle_position(vehicle_id, {
-            "vehicle_id": vehicle_id,
-            "camera_id": camera_id,
-            "track_id": track_id,
-            "position": position,
-            "identity_status": identity_status,
-        })
 
         matched_vehicle_id, _, matched_status = self.match_vehicle_if_ready(vehicle_id, camera_id, track_id)
         if matched_status:
@@ -171,6 +161,10 @@ class ReIDMatcher:
                 identity_status,
                 ttl_seconds=REID_CONFIG["mapping_ttl_seconds"],
             )
+
+        vehicle_data = self.redis_client.get_vehicle_feature(vehicle_id)
+        is_ready_to_display = bool(matched_status) or bool(vehicle_data and vehicle_data.get("has_matched") is True)
+        if is_ready_to_display:
             self.redis_client.save_vehicle_position(vehicle_id, {
                 "vehicle_id": vehicle_id,
                 "camera_id": camera_id,
@@ -178,8 +172,10 @@ class ReIDMatcher:
                 "position": position,
                 "identity_status": identity_status,
             })
+            self.sql_client.upsert_vehicle_record(vehicle_id, camera_id, position)
+        else:
+            self.redis_client.delete_vehicle_position(vehicle_id)
 
-        self.sql_client.upsert_vehicle_record(vehicle_id, camera_id, position)
         return vehicle_id
 
     def process_active_tracks(self):

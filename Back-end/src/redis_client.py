@@ -110,6 +110,10 @@ class RedisClient:
         position_data["timestamp"] = time.time()
         self.client.set(key, json.dumps(position_data))
 
+    def delete_vehicle_position(self, vehicle_global_id):
+        key = REDIS_KEYS["vehicle_positions"].format(vehicle_global_id=vehicle_global_id)
+        self.client.delete(key)
+
     def get_all_vehicle_features(self):
         pattern = REDIS_KEYS["vehicle_features"].format(vehicle_global_id="*")
         vehicles = []
