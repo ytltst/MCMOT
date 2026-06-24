@@ -50,9 +50,6 @@ class ViewAdjustWindow:
         self.project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.workspace_root = os.path.dirname(self.project_root)
         self.frontend_app_path = os.path.join(self.workspace_root, "Front-end", "src", "App.vue")
-        self.log_dir = os.path.join(self.project_root, "logs")
-        self.camera_message_log = os.path.join(self.log_dir, "camera_view_messages.jsonl")
-        self.camera_params_path = os.path.join(self.log_dir, "camera_view_params_latest.json")
 
         self.connection = None
         self.websocket = None
@@ -310,24 +307,13 @@ class ViewAdjustWindow:
             return
 
         if message_type == "view_screenshot":
-            self.save_camera_message(payload)
             self.root.after(0, lambda: self.show_screenshot(payload))
             return
 
         if message_type in {"camera_position", "camera_params", "camera_info"}:
-            self.save_camera_message(payload)
             self.latest_params = payload
             self.root.after(0, lambda: self.show_camera_params(payload))
             self.root.after(0, lambda: self.write_latest_params_to_app(show_message=False))
-
-    def save_camera_message(self, payload):
-        os.makedirs(self.log_dir, exist_ok=True)
-        payload.setdefault("received_at", time.time())
-        with open(self.camera_message_log, "a", encoding="utf-8") as file:
-            file.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        if payload.get("type") in {"camera_position", "camera_params", "camera_info"}:
-            with open(self.camera_params_path, "w", encoding="utf-8") as file:
-                json.dump(payload, file, ensure_ascii=False, indent=2)
 
     def show_screenshot(self, payload):
         image_data = payload.get("image")

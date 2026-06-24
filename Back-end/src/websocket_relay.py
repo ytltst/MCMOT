@@ -4,9 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
-import os
 import struct
-import time
 
 from src.config import WEBSOCKET_CONFIG
 
@@ -20,9 +18,6 @@ class WebSocketRelay:
         self.port = int(WEBSOCKET_CONFIG.get("relay_port", 8000))
         self.path = WEBSOCKET_CONFIG.get("relay_path", "/ws")
         self.clients = set()
-        self.project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        self.log_dir = os.path.join(self.project_root, "logs")
-        self.camera_message_log = os.path.join(self.log_dir, "camera_view_messages.jsonl")
 
     async def start(self):
         server = await asyncio.start_server(self.handle_client, self.host, self.port)
@@ -47,7 +42,6 @@ class WebSocketRelay:
                 message = await self.read_text_frame(reader)
                 if message is None:
                     break
-                self.save_camera_message_if_needed(message)
                 await self.broadcast(message, exclude=None)
         except asyncio.IncompleteReadError:
             pass
@@ -151,23 +145,6 @@ class WebSocketRelay:
 
         for client in disconnected:
             self.clients.discard(client)
-
-    def save_camera_message_if_needed(self, message):
-        try:
-            payload = json.loads(message)
-        except Exception:
-            return
-
-        message_type = payload.get("type")
-        if message_type not in {"view_screenshot", "camera_position", "camera_params", "camera_info"}:
-            return
-
-        os.makedirs(self.log_dir, exist_ok=True)
-        payload.setdefault("received_at", time.time())
-        with open(self.camera_message_log, "a", encoding="utf-8") as file:
-            file.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        print(f"[WebSocket中转服务] 已保存前端相机参数消息：{message_type}", flush=True)
-
 
 def main():
     relay = WebSocketRelay()
