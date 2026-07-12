@@ -31,6 +31,7 @@ let mapResizeHandler = null;
 let truckAnimations = {}; // 存储每辆车当前的移动动画，避免多个动画叠加
 let truckLastSeenAt = {}; // 记录每辆车最后一次收到有效位置的时间
 let trackEntityKeyMap = {}; // camera_id:track_id -> 稳定实体ID，避免ReID换全局ID时实体闪烁
+let trackRenderedKeyMap = {}; // camera_id:track_id -> 当前实际渲染的模型key
 let websocketClientNameList = new Set(); // 存储已存在的客户端名
 const availableCameraIds = [1, 2, 3];
 let myHostname = 'frontend-map'; // 当前地图前端客户端名
@@ -64,15 +65,20 @@ const CAMERA_VIEW_PARAMS = {
   },
 };
 const ACTIVE_POSITION_MAX_AGE_SECONDS = 10; // 后端/ReID偶发延迟时不立即丢弃车辆
-const TRUCK_ENTITY_STALE_SECONDS = 15; // 超过该时间仍无任何位置更新才删除模型
+const TRUCK_ENTITY_STALE_SECONDS = 60; // 超过该时间仍无任何位置更新才删除模型
 const MOVE_ANIMATION_DURATION_MS = 800;
 const MIN_MOVE_DISTANCE_METERS = 0.3;
 const TRUCK_MODEL_SCALE = 0.18;
 const TRUCK_ENTITY_PREFIX = 'tracked_vehicle:';
+const SPATIAL_HANDOFF_ENABLED = true;
+const SPATIAL_HANDOFF_DISTANCE_METERS = 35;
+const SPATIAL_HANDOFF_SOURCE_CAMERA = 2;
+const SPATIAL_HANDOFF_TARGET_CAMERA = 1;
 
 const positionsPayload = ref(null);
 const positionsConnected = ref(false);
 const realtimeSockets = [];
+let spatialHandoffAliasMap = {};
 
 const positions = computed(() => positionsPayload.value?.data ?? []);
 
@@ -233,6 +239,7 @@ function normalizeBackendSnapshot(payload) {
     timestamp: now,
     data: sourceItems.map((item) => ({
       vehicle_id: item.vehicle_id || item.global_id,
+      entity_key: item.entity_key || item.vehicle_id || item.global_id,
       camera_id: item.camera_id,
       track_id: item.track_id,
       position: item.position,
@@ -252,6 +259,11 @@ function getVehicleRatio(item) {
 function getStableTruckKey(item) {
   if (!item) {
     return null;
+  }
+
+  const entityKey = item.entity_key || item.vehicle_id;
+  if (entityKey && entityKey !== '-') {
+    return String(entityKey);
   }
 
   const cameraId = item.camera_id ?? item.cameraId;
@@ -293,8 +305,98 @@ function selectLatestVehiclePositions(items) {
   return Array.from(latestByTruckKey.values());
 }
 
+function getCameraId(item) {
+  const cameraId = Number(item?.camera_id ?? item?.cameraId);
+  return Number.isFinite(cameraId) ? cameraId : null;
+}
+
+function removeTruckEntityByKey(viewer, truckKey) {
+  if (!viewer || !truckKey || !trucks[truckKey]) {
+    return;
+  }
+  cancelTruckAnimation(truckKey);
+  viewer.entities.remove(trucks[truckKey]);
+  delete trucks[truckKey];
+  delete truckLastSeenAt[truckKey];
+}
+
+function resolveSpatialHandoffs(viewer, items) {
+  if (!SPATIAL_HANDOFF_ENABLED || !viewer) {
+    return items;
+  }
+
+  const projectedItems = items
+      .map((item) => ({
+        item,
+        truckKey: item.__truckKey || getStableTruckKey(item),
+        cameraId: getCameraId(item),
+        cartesian: vehiclePositionToCartesian(viewer, item),
+      }))
+      .filter((entry) => entry.truckKey && entry.cameraId && entry.cartesian);
+
+  const sourceEntries = projectedItems.filter((entry) => entry.cameraId === SPATIAL_HANDOFF_SOURCE_CAMERA);
+  const targetEntries = projectedItems.filter((entry) => entry.cameraId === SPATIAL_HANDOFF_TARGET_CAMERA);
+  const consumedTargetKeys = new Set();
+  const sourceAliasByKey = new Map();
+  const aliasTargetKeys = new Set(Object.values(spatialHandoffAliasMap));
+
+  for (const source of sourceEntries) {
+    const existingAlias = spatialHandoffAliasMap[source.truckKey];
+    if (existingAlias) {
+      sourceAliasByKey.set(source.truckKey, existingAlias);
+      consumedTargetKeys.add(existingAlias);
+      aliasTargetKeys.add(existingAlias);
+      continue;
+    }
+
+    let bestTarget = null;
+    let bestDistance = Infinity;
+    for (const target of targetEntries) {
+      if (consumedTargetKeys.has(target.truckKey)) {
+        continue;
+      }
+      const distance = Cesium.Cartesian3.distance(source.cartesian, target.cartesian);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        bestTarget = target;
+      }
+    }
+
+    if (bestTarget && bestDistance <= SPATIAL_HANDOFF_DISTANCE_METERS) {
+      spatialHandoffAliasMap[source.truckKey] = bestTarget.truckKey;
+      sourceAliasByKey.set(source.truckKey, bestTarget.truckKey);
+      consumedTargetKeys.add(bestTarget.truckKey);
+      aliasTargetKeys.add(bestTarget.truckKey);
+      removeTruckEntityByKey(viewer, source.truckKey);
+    }
+  }
+
+  return items
+      .filter((item) => {
+        const truckKey = item.__truckKey || getStableTruckKey(item);
+        const cameraId = getCameraId(item);
+        if (cameraId === SPATIAL_HANDOFF_TARGET_CAMERA && aliasTargetKeys.has(truckKey)) {
+          return false;
+        }
+        return true;
+      })
+      .map((item) => {
+        const truckKey = item.__truckKey || getStableTruckKey(item);
+        const aliasKey = sourceAliasByKey.get(truckKey) || spatialHandoffAliasMap[truckKey];
+        if (!aliasKey) {
+          return item;
+        }
+        return {
+          ...item,
+          __truckKey: aliasKey,
+          entity_key: aliasKey,
+          identity_status: item.identity_status || '经过距离约束接管已有模型',
+        };
+      });
+}
+
 function getRenderablePositions() {
-  return selectLatestVehiclePositions(positions.value);
+  return resolveSpatialHandoffs(cesiumViewer, selectLatestVehiclePositions(positions.value));
 }
 
 function createProjectionViewer(cameraId, cameraParams) {
@@ -426,8 +528,29 @@ function syncTruckEntitiesWithPositions(items) {
   }
 
   const now = Date.now() / 1000;
-  for (const item of items) {
-    const truckKey = item.__truckKey || getStableTruckKey(item);
+  const renderItems = items.map((item) => ({
+    item,
+    truckKey: item.__truckKey || getStableTruckKey(item),
+    trackKey: (
+      item.camera_id !== undefined && item.camera_id !== null
+      && item.track_id !== undefined && item.track_id !== null
+    ) ? `${item.camera_id}:${item.track_id}` : null,
+  }));
+  const currentTruckKeys = new Set(renderItems.map((entry) => entry.truckKey).filter(Boolean));
+
+  for (const entry of renderItems) {
+    if (!entry.trackKey || !entry.truckKey) {
+      continue;
+    }
+
+    const previousTruckKey = trackRenderedKeyMap[entry.trackKey];
+    if (previousTruckKey && previousTruckKey !== entry.truckKey && !currentTruckKeys.has(previousTruckKey)) {
+      removeTruckEntityByKey(viewer, previousTruckKey);
+    }
+    trackRenderedKeyMap[entry.trackKey] = entry.truckKey;
+  }
+
+  for (const {item, truckKey} of renderItems) {
     if (!truckKey) {
       continue;
     }
@@ -635,6 +758,8 @@ onUnmounted(() => {
   truckAnimations = {};
   truckLastSeenAt = {};
   trackEntityKeyMap = {};
+  trackRenderedKeyMap = {};
+  spatialHandoffAliasMap = {};
   trucks = {};
   cesiumViewer = null;
   destroyProjectionViewers();

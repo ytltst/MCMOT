@@ -31,7 +31,7 @@ class RedisClient:
             return 0.0
         return float(np.dot(feat1, feat2) / (norm1 * norm2))
 
-    def save_vehicle_feature(self, vehicle_global_id, feature_vector, camera_id, track_id):
+    def save_vehicle_feature(self, vehicle_global_id, feature_vector, camera_id, track_id, position=None):
         key = REDIS_KEYS["vehicle_features"].format(vehicle_global_id=vehicle_global_id)
         existing_data = self.client.get(key)
 
@@ -56,6 +56,7 @@ class RedisClient:
             vehicle_data["metadata"].append({
                 "camera_id": camera_id,
                 "track_id": track_id,
+                "position": position,
                 "timestamp": time.time(),
             })
         else:
@@ -70,6 +71,7 @@ class RedisClient:
                 vehicle_data["metadata"][replace_index] = {
                     "camera_id": camera_id,
                     "track_id": track_id,
+                    "position": position,
                     "timestamp": time.time(),
                 }
 
@@ -110,9 +112,42 @@ class RedisClient:
         position_data["timestamp"] = time.time()
         self.client.set(key, json.dumps(position_data))
 
+    def get_vehicle_position(self, vehicle_global_id):
+        key = REDIS_KEYS["vehicle_positions"].format(vehicle_global_id=vehicle_global_id)
+        data = self.client.get(key)
+        return json.loads(data) if data else None
+
     def delete_vehicle_position(self, vehicle_global_id):
         key = REDIS_KEYS["vehicle_positions"].format(vehicle_global_id=vehicle_global_id)
         self.client.delete(key)
+
+    def save_vehicle_authority(self, vehicle_global_id, camera_id, track_id, ttl_seconds=None):
+        key = REDIS_KEYS["vehicle_authority"].format(vehicle_global_id=vehicle_global_id)
+        payload = {
+            "vehicle_id": vehicle_global_id,
+            "camera_id": int(camera_id),
+            "track_id": int(track_id),
+            "timestamp": time.time(),
+        }
+        if ttl_seconds and ttl_seconds > 0:
+            self.client.setex(key, int(ttl_seconds), json.dumps(payload))
+        else:
+            self.client.set(key, json.dumps(payload))
+        return payload
+
+    def get_vehicle_authority(self, vehicle_global_id):
+        key = REDIS_KEYS["vehicle_authority"].format(vehicle_global_id=vehicle_global_id)
+        data = self.client.get(key)
+        return json.loads(data) if data else None
+
+    def current_track_has_authority(self, vehicle_global_id, camera_id, track_id):
+        authority = self.get_vehicle_authority(vehicle_global_id)
+        if not authority:
+            return True
+        return (
+            int(authority.get("camera_id")) == int(camera_id)
+            and int(authority.get("track_id")) == int(track_id)
+        )
 
     def get_all_vehicle_features(self):
         pattern = REDIS_KEYS["vehicle_features"].format(vehicle_global_id="*")
@@ -126,6 +161,62 @@ class RedisClient:
                 vehicle_data["feature"] = vehicle_data["features"][0]
             vehicles.append(vehicle_data)
         return vehicles
+
+    def find_recent_vehicle_id_by_track(self, camera_id, track_id, max_age_seconds=None):
+        now = time.time()
+        best_vehicle_id = None
+        best_timestamp = 0.0
+
+        position_pattern = REDIS_KEYS["vehicle_positions"].format(vehicle_global_id="*")
+        for key in self.client.scan_iter(match=position_pattern):
+            data = self.client.get(key)
+            if not data:
+                continue
+            try:
+                payload = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            if int(payload.get("camera_id", -1)) != int(camera_id) or int(payload.get("track_id", -1)) != int(track_id):
+                continue
+            timestamp = float(payload.get("timestamp", 0))
+            if max_age_seconds and now - timestamp > max_age_seconds:
+                continue
+            if timestamp > best_timestamp:
+                best_timestamp = timestamp
+                best_vehicle_id = payload.get("vehicle_id")
+
+        for vehicle_data in self.get_all_vehicle_features():
+            for metadata in vehicle_data.get("metadata", []):
+                if int(metadata.get("camera_id", -1)) != int(camera_id) or int(metadata.get("track_id", -1)) != int(track_id):
+                    continue
+                timestamp = float(metadata.get("timestamp", 0))
+                if max_age_seconds and now - timestamp > max_age_seconds:
+                    continue
+                if timestamp > best_timestamp:
+                    best_timestamp = timestamp
+                    best_vehicle_id = vehicle_data.get("vehicle_id")
+
+        return best_vehicle_id
+
+    def get_recent_vehicle_positions_by_camera(self, camera_id, max_age_seconds):
+        now = time.time()
+        positions = []
+        pattern = REDIS_KEYS["vehicle_positions"].format(vehicle_global_id="*")
+        for key in self.client.scan_iter(match=pattern):
+            data = self.client.get(key)
+            if not data:
+                continue
+            try:
+                payload = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            if int(payload.get("camera_id", -1)) != int(camera_id):
+                continue
+            timestamp = float(payload.get("timestamp", 0))
+            if max_age_seconds and now - timestamp > max_age_seconds:
+                continue
+            positions.append(payload)
+        return positions
 
     def get_active_vehicle_ids(self):
         active_vehicle_ids = set()
@@ -160,6 +251,7 @@ class RedisClient:
         target_position_key = REDIS_KEYS["vehicle_positions"].format(vehicle_global_id=target_vehicle_id)
         source_match_key = REDIS_KEYS["cross_camera_matches"].format(vehicle_global_id=source_vehicle_id)
         target_match_key = REDIS_KEYS["cross_camera_matches"].format(vehicle_global_id=target_vehicle_id)
+        source_authority_key = REDIS_KEYS["vehicle_authority"].format(vehicle_global_id=source_vehicle_id)
 
         source_feature_data = self.client.get(source_feature_key)
         source_position_data = self.client.get(source_position_key)
@@ -178,7 +270,7 @@ class RedisClient:
             position_data["timestamp"] = time.time()
             self.client.set(target_position_key, json.dumps(position_data))
 
-        self.client.delete(source_feature_key, source_position_key, source_match_key, target_match_key)
+        self.client.delete(source_feature_key, source_position_key, source_match_key, target_match_key, source_authority_key)
 
         current_mapping_key = None
         current_status_key = None
@@ -229,6 +321,7 @@ class RedisClient:
         for vehicle_id in stale_vehicle_ids:
             deleted_keys += self.client.delete(
                 REDIS_KEYS["vehicle_positions"].format(vehicle_global_id=vehicle_id),
+                REDIS_KEYS["vehicle_authority"].format(vehicle_global_id=vehicle_id),
                 REDIS_KEYS["vehicle_features"].format(vehicle_global_id=vehicle_id),
                 REDIS_KEYS["cross_camera_matches"].format(vehicle_global_id=vehicle_id),
             )
@@ -261,6 +354,7 @@ class RedisClient:
             REDIS_KEYS["global_id_mapping"].format(camera_id="*", track_id="*"),
             REDIS_KEYS["identity_status"].format(camera_id="*", track_id="*"),
             REDIS_KEYS["vehicle_positions"].format(vehicle_global_id="*"),
+            REDIS_KEYS["vehicle_authority"].format(vehicle_global_id="*"),
             REDIS_KEYS["vehicle_features"].format(vehicle_global_id="*"),
             REDIS_KEYS["cross_camera_matches"].format(vehicle_global_id="*"),
             REDIS_KEYS["tracker_ready"].format(camera_id="*"),

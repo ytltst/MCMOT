@@ -102,6 +102,38 @@ REID_CONFIG = {
     "portreid_weight_path": "./model/portreid/weights/resnet50_checkpoint_2040.pt",
 }
 
+CROSS_CAMERA_SPATIAL_CONFIG = {
+    "enabled": True,
+    "authority_enabled": True,
+    "handoff_camera_priority": [2, 1, 3],
+    "min_features_for_spatial_match": 1,
+    "bootstrap_handoff": {
+        "enabled": False,
+        "source_camera_id": 1,
+        "target_camera_id": 2,
+        "max_candidate_age_seconds": 30,
+        "max_normalized_distance": 0.20,
+    },
+    "pairs": {
+        "1-2": {
+            "enabled": True,
+            "max_distance": 0.35,
+            "min_feature_similarity": 0.0,
+            "spatial_score_weight": 0.45,
+            "feature_score_weight": 0.55,
+            "score_threshold": 0.25,
+            "overlap_regions": {
+                "1": [[0.35, 0.0], [1.0, 0.0], [1.0, 1.0], [0.35, 1.0]],
+                "2": [[0.0, 0.0], [0.65, 0.0], [0.65, 1.0], [0.0, 1.0]],
+            },
+            "transforms": {
+                "1": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                "2": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            },
+        },
+    },
+}
+
 MAP_CONFIG = {
     "map_width": 1000,
     "map_height": 600,
@@ -122,6 +154,7 @@ REDIS_KEYS = {
     "global_id_mapping": "mapping:global_id:{camera_id}:{track_id}",
     "identity_status": "mapping:identity_status:{camera_id}:{track_id}",
     "vehicle_positions": "vehicle:positions:{vehicle_global_id}",
+    "vehicle_authority": "vehicle:authority:{vehicle_global_id}",
     "latest_frame": "camera:frame:{camera_id}",
     "tracker_ready": "tracker:ready:{camera_id}",
     "sync_start_time": "system:sync_start_time",
